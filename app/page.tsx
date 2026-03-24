@@ -53,6 +53,16 @@ const FIELD_SELECTOR_SCHEMA = {
   required: ["required_fields"]
 };
 
+const PLANNING_PROMPT = `You are an expert AI architect. Given the JSON prompt payload, create a clear, structured architecture plan for the image generation.
+1. Break down the visual elements into a logical sequence.
+2. Create a simple ASCII art representation of the scene layout.
+3. Output strictly in the following format:
+PLAN:
+[Your plan here]
+
+ASCII:
+[Your ASCII art here]`;
+
 function buildResponseSchema(requiredFields: string[]) {
   return {
     type: Type.OBJECT,
@@ -223,9 +233,11 @@ type Message = {
   type: 'text' | 'generation' | 'error';
   content: string;
   media?: { data: string; mimeType: string }[];
-  status?: 'prompting' | 'imaging' | 'complete' | 'error';
+  status?: 'prompting' | 'planning' | 'imaging' | 'complete' | 'error';
   jsonPayload?: PromptPayload;
   imageUrl?: string;
+  plan?: string;
+  ascii?: string;
 };
 
 declare global {
@@ -295,7 +307,7 @@ function ApiKeyScreen({ onKeySelected }: { onKeySelected: () => void }) {
   );
 }
 
-function MessageBubble({ msg, onImageClick }: { msg: Message, onImageClick?: (url: string) => void }) {
+function MessageBubble({ msg, onImageClick, onGenerateImage }: { msg: Message, onImageClick?: (url: string) => void, onGenerateImage?: (msgId: string) => void }) {
   if (msg.role === 'user') {
     return (
       <motion.div 
@@ -352,6 +364,22 @@ function MessageBubble({ msg, onImageClick }: { msg: Message, onImageClick?: (ur
               </div>
             )}
             
+            {msg.status === 'planning' && (
+              <div className="p-6 text-[#EAEAEA] font-mono text-sm">
+                <h3 className="text-[#FFCC00] uppercase tracking-widest mb-4">Architecture Plan</h3>
+                <pre className="text-xs text-[#888] mb-6 whitespace-pre-wrap">{msg.plan}</pre>
+                <div className="border border-[#333] p-4 bg-[#050505] mb-6">
+                  <pre className="text-[10px] text-[#FFCC00]">{msg.ascii}</pre>
+                </div>
+                <button
+                  onClick={() => onGenerateImage?.(msg.id)}
+                  className="w-full bg-[#FFCC00] text-black hover:bg-white font-bold uppercase tracking-widest py-3 px-4 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  Generate Image
+                </button>
+              </div>
+            )}
+
             {msg.status === 'imaging' && (
               <div className="p-8 flex flex-col items-center justify-center text-[#888] gap-4">
                 <Loader2 className="w-8 h-8 animate-spin text-[#FFCC00]" />
@@ -515,7 +543,7 @@ function ChatInterface({ onResetKey }: { onResetKey: () => void }) {
 
       // 1. Generate JSON Prompt
       const promptResponse = await ai.models.generateContent({
-        model: 'gemini-3.1-pro-preview', // Updated from experimental model to supported model.
+        model: 'gemini-3.1-pro-preview',
         contents: { parts },
         config: {
           systemInstruction: SYSTEM_PROMPT,
@@ -529,41 +557,19 @@ function ChatInterface({ onResetKey }: { onResetKey: () => void }) {
       jsonStr = jsonStr.replace(/```json/g, '').replace(/```/g, '').trim();
       const payload = JSON.parse(jsonStr);
 
-      setMessages(prev => prev.map(msg => 
-        msg.id === assistantMsgId 
-          ? { ...msg, status: 'imaging', jsonPayload: payload }
-          : msg
-      ));
-
-      // 2. Generate Image
-      const imageResponse = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-image-preview',
-        contents: {
-          parts: [
-            { text: payload.master_prompt }
-          ]
-        },
-        config: {
-          imageConfig: {
-            aspectRatio: currentAspectRatio,
-            imageSize: "1K"
-          }
-        }
+      // --- NEW STEP: Planning ---
+      const planResponse = await ai.models.generateContent({
+        model: 'gemini-3-flash-preview',
+        contents: { parts: [{ text: `JSON Payload: ${JSON.stringify(payload)}\n\n${PLANNING_PROMPT}` }] },
       });
 
-      let imageUrl = '';
-      for (const part of imageResponse.candidates?.[0]?.content?.parts || []) {
-        if (part.inlineData) {
-          imageUrl = `data:image/png;base64,${part.inlineData.data}`;
-          break;
-        }
-      }
-
-      if (!imageUrl) throw new Error("No image was returned by the model.");
+      const planText = planResponse.text || '';
+      const plan = planText.split('ASCII:')[0].replace('PLAN:', '').trim();
+      const ascii = planText.split('ASCII:')[1]?.trim() || '';
 
       setMessages(prev => prev.map(msg => 
         msg.id === assistantMsgId 
-          ? { ...msg, status: 'complete', imageUrl }
+          ? { ...msg, status: 'planning', jsonPayload: payload, plan, ascii }
           : msg
       ));
 
@@ -581,6 +587,60 @@ function ChatInterface({ onResetKey }: { onResetKey: () => void }) {
       }
     } finally {
       setIsGeneratingPrompt(false);
+    }
+  };
+
+  const generateImage = async (msgId: string) => {
+    const msg = messages.find(m => m.id === msgId);
+    if (!msg || !msg.jsonPayload) return;
+
+    setMessages(prev => prev.map(m => 
+      m.id === msgId 
+        ? { ...m, status: 'imaging' }
+        : m
+    ));
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
+      
+      // 2. Generate Image
+      const imageResponse = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-image-preview',
+        contents: {
+          parts: [
+            { text: msg.jsonPayload.master_prompt }
+          ]
+        },
+        config: {
+          imageConfig: {
+            aspectRatio: aspectRatio,
+            imageSize: "1K"
+          }
+        }
+      });
+
+      let imageUrl = '';
+      for (const part of imageResponse.candidates?.[0]?.content?.parts || []) {
+        if (part.inlineData) {
+          imageUrl = `data:image/png;base64,${part.inlineData.data}`;
+          break;
+        }
+      }
+
+      if (!imageUrl) throw new Error("No image was returned by the model.");
+
+      setMessages(prev => prev.map(m => 
+        m.id === msgId 
+          ? { ...m, status: 'complete', imageUrl }
+          : m
+      ));
+    } catch (error: any) {
+      console.error("Generation error:", error);
+      setMessages(prev => prev.map(m => 
+        m.id === msgId 
+          ? { ...m, status: 'error', type: 'error', content: error.message || "Failed to generate." }
+          : m
+      ));
     }
   };
 
@@ -628,7 +688,7 @@ function ChatInterface({ onResetKey }: { onResetKey: () => void }) {
             </div>
           ) : (
             messages.map(msg => (
-              <MessageBubble key={msg.id} msg={msg} onImageClick={setSelectedImage} />
+              <MessageBubble key={msg.id} msg={msg} onImageClick={setSelectedImage} onGenerateImage={generateImage} />
             ))
           )}
           <div ref={messagesEndRef} />
